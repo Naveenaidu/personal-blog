@@ -30,8 +30,9 @@ As a reminder, this series is split into three parts:
    systems struggle to provide it.
 2. **Part 2 (this post):** Ceph's backends in order (EBOFS → FileStore on Btrfs
    → FileStore on XFS → NewStore) and how each of them ran into these problems.
-3. **Part 3:** How all of these learnings shaped BlueStore, and the price it
-   pays for owning the disk.
+3. **[Part 3](/why-is-blue-store-the-way-it-is-part-3-how-all-of-this-shaped-blue-store):**
+   How all of these learnings shaped BlueStore, and the price it pays for owning
+   the disk.
 
 While reading the paper, one pattern that showed up was: "each workaround fixed
 one problem and created a new one". This says a lot about how software evolves
@@ -443,7 +444,8 @@ One important take-away is, with every step - Ceph needed a little less from the
 file system. Maybe that is what led the developers to ask the question "What if
 we remove the file system completely?"
 
-And that is exactly what BlueStore does. In Part 3 - we will look at how all of
-these learnings shaped BlueStore!
+And that is exactly what BlueStore does. In
+[Part 3](/why-is-blue-store-the-way-it-is-part-3-how-all-of-this-shaped-blue-store) -
+we will look at how all of these learnings shaped BlueStore!
 
 Ciao until then!

@@ -1,0 +1,155 @@
+---
+title: "Why Is BlueStore the Way It Is? Part 3: How All of This Shaped BlueStore"
+slug: /why-is-blue-store-the-way-it-is-part-3-how-all-of-this-shaped-blue-store
+date: 2026-12-19
+draft: false
+tags:
+  - ceph
+  - bluestore
+  - storage
+  - distributed-systems
+---
+
+Hey folks, this is the last part of the series. In [Part 1](/why-is-blue-store-the-way-it-is-part-1-why-file-systems-fall-short) we saw why file systems struggle as a storage backend, and in [Part 2](/why-is-blue-store-the-way-it-is-part-2-cephs-backends-in-detail) we saw how each of Ceph's backends ran into those problems.
+
+For an introduction of what BlueStore is, please have a look at my [other blog](/learning-blue-store-a-gentle-introduction-to-cephs-storage-engine).
+
+In this post we will see how all of the learnings from the previous backends helped in the architecture of BlueStore. Almost every design decision in BlueStore is an answer to a specific problem we saw in the previous posts.
+
+```
+EBOFS            → own the disk
+FileStore/Btrfs  → don't depend on one file system's features
+FileStore/XFS    → the file system must not be the source of truth for metadata
+NewStore         → put metadata in RocksDB… but not on top of a file system
+                                   │
+                                   ▼
+                               BlueStore
+```
+
+The architecture:
+
+```
+              BlueStore
+        ┌──────────────────────────────────┐
+        │                                  │
+   object data                         metadata
+        │                                  │
+        │                            ┌───────────┐
+        │                            │  RocksDB  │
+        │                            ├───────────┤
+        │                            │  BlueFS   │  ← tiny file system, just for RocksDB
+        │                            └─────┬─────┘
+        ▼                                  ▼
+ ┌─────────────────────────────────────────────────┐
+ │            raw block device (no XFS)            │
+ └─────────────────────────────────────────────────┘
+```
+
+Two major decisions:
+1. Data goes straight into the raw disk using direct I/O. This skips the file system and the page cache.
+2. All metadata goes into RocksDB, which runs on BlueFS
+
+BlueStore keeps NewStore's good idea (RocksDB for metadata) and removes what hurt NewStore (the file system underneath).
+
+## Lesson 1: Transactions without a journal on a journal
+
+**The problem we saw:** FileStore faked transactions with a journal and wrote every byte twice. NewStore used RocksDB's atomic batches but it ended up paying the cost of 4 disk flushes per object because everything sat on XFS.
+
+**What BlueStore does:** for writes at or above the _minimum allocation size_, BlueStore uses **copy-on-write**
+
+```
+1. allocate fresh space on disk, write the new data there, flush   ← nobody points to it yet
+2. one RocksDB batch: object A's extents → new location,
+                       version = 42, PG log entry 42                 ← the atomic switch
+```
+
+- A crash before step 2 leaves data that nobody points to, so that space is still free. A crash after step 2 means the write fully happened.
+- The data is written **once**. No double writes.
+- Creating an object needs 2 flushes (one for the data, one for RocksDB's WAL) instead of NewStore's 4. For this, RocksDB was also changed to reuse its WAL files, so that BlueFS doesn't have to update its own journal on every commit.
+
+For smaller writes, allocating a fresh block every time would waste space and fragment the disk. So BlueStore does a deferred write:
+
+1. put the small data into RocksDB, in the same batch as the metadata ← commit
+2. later, asynchronously, overwrite the data in place on disk
+3. delete the deferred record from RocksDB
+
+The small data does get written twice here, but it saves us from waiting on a separate data write before the commit.
+
+Note: In the paper, the minimum allocation size is 64 KiB for HDDs and 16 KiB for SSDs. Since Pacific it is 4 KiB for both. On HDDs, writes smaller than 64 KiB are still deferred by default, this is now controlled by `bluestore_prefer_deferred_size_hdd`.
+
+## Lesson 2: Metadata as sorted keys, not directories
+
+**The problem we saw:** FileStore stored metadata in directories, inodes and xattrs. Enumeration was slow and unordered, directory splitting caused cluster-wide stalls, and long names and xattr limits needed workarounds.
+
+**What BlueStore does:** everything lives in RocksDB, organized into **namespaces** by key prefix:
+
+```
+O…  object metadata  (size, version, extents, checksums, small attrs)
+M…  omap key-values
+B…  block allocation (free list)
+C…  collections (PGs)
+```
+
+An object key encodes its pool, its hash and its name, so keys sort in exactly the order Ceph needs:
+
+```
+O 12 . e532 . rbd_data.abc...05
+O 12 . e832 . rbd_data.def...01
+```
+
+- **Enumeration** is a range scan: "the next 100 objects in this PG after hash H" is a seek plus a short read. Scrub and backfill get the sorted, resumable listing they need.
+- **Collection splitting** is nearly free. A collection is defined by a hash prefix and a number of significant bits. For example, `C12.e4-6` means "pool 12, objects whose hash starts with the 6 significant bits of `e4`", so `e532` is in it and `e832` is not. Splitting a PG just means using **one more bit**. No files are moved. (In Part 2 the PG was decided by the _last_ digits of the hash. BlueStore stores the hash bit-reversed in the key, that is why it is "starts with" here.)
+- **Directory splitting** is gone, since there are no directories. This is why Fig. 9 in the paper shows no sudden drop for BlueStore where FileStore's throughput collapsed for minutes. BlueStore does slow down gradually though, because of RocksDB compaction.
+- **No file system limits on names or xattrs.** Names and attributes are just keys and values.
+
+Even BlueStore's internal bookkeeping, like which disk blocks are free, is stored as key-values. That means changing the on-disk format is mostly a matter of adding new keys, not redesigning a disk layout. (Newer versions moved the free list out of RocksDB into its own file by default, when the DB is not on an HDD. This is the Null FreelistManager that I mentioned in the intro blog.)
+
+## Lesson 3: Clones and snapshots should be cheap
+
+**The problem we saw:** FileStore on XFS had no copy-on-write, so cloning an object meant copying all its data. That made Ceph snapshots slow and erasure-coded overwrites impractical.
+
+**What BlueStore does:** a **clone just increments the reference count** on the existing extents. Shared extents are never overwritten in place, so later writes to either copy go to fresh space. (This is only for the object data, the omap keys are still copied.)
+
+This had a big knock-on effect. Erasure-coded overwrites need each OSD to keep a copy of its old chunk during a two-phase commit. With BlueStore that "copy" is a refcount bump, not a physical copy. The paper measured **6× more IOPS on EC 4+2 and 8× on EC 5+1** compared to FileStore for random 4 KiB writes on HDDs, which finally made EC pools usable for RBD and CephFS.
+
+## Lesson 4: Own the whole I/O path
+
+**The problem we saw:** with FileStore, the kernel's page cache decided when to write dirty data back to disk, causing unpredictable latency spikes FileStore couldn't control.
+
+**What BlueStore does:** it uses **direct I/O** and skips the page cache entirely, so it decides exactly when data hits the disk. The result in the paper is an **order of magnitude lower tail latency** for object writes (Fig. 8).
+
+Owning the I/O path also enabled features that were hard or impossible on a general-purpose file system:
+
+- **Checksums on every write**, verified on every read. Because BlueStore knows how data will be used, it can choose the checksum granularity. For example, read-only RGW objects can be checksummed in 128 KiB blocks instead of 4 KiB, cutting checksum metadata dramatically.
+- **Inline compression**, applied to objects that are unlikely to be overwritten. This is off by default.
+- **Freedom to support new hardware**, such as SMR drives and ZNS SSDs, without waiting for a file system to adopt them. (I'm skipping this in depth, as mentioned in Part 1. The zoned device support in BlueStore has also been [removed](https://github.com/ceph/ceph/commit/169bd8553ed5c0985e46c5da366a07965bc362e6) since then.)
+
+## The price BlueStore pays
+
+Owning everything means rebuilding things the file system used to provide for free. The paper talks about most of these (mainly in §7):
+
+- **Its own cache.** Without the page cache, BlueStore needs its own (a 2Q cache), and at the time of the paper its size was a fixed setting that had to be tuned by hand. Newer versions resize it automatically to stay within `osd_memory_target`, but it still doesn't grow and shrink with the machine's free memory like the page cache does.
+- **Its own allocator.** BlueStore tracks free space itself. The paper's version used a hierarchy of bitmaps with a fixed memory cost of about 35 MiB per TB of disk. The default now is the `HybridAllocator`.
+- **RocksDB's costs.** Compaction and write amplification became the main limits on fast NVMe drives, and every value is serialized in and out of RocksDB, costing CPU.
+- **Tooling.** You can no longer `ls` your objects. Tools like `ceph-bluestore-tool` and `ceph-objectstore-tool` had to be built instead.
+- **CPU becomes the bottleneck** on modern NVMe, which is what motivated the next chapter of this story: Crimson and SeaStore.
+
+## Wrapping Up
+
+Coming back to the two questions I started with in Part 1:
+
+**1. Why a bespoke backend instead of a file system?**  
+Because a distributed storage system needs things a general-purpose file system wasn't built to give cheaply: atomic multi-operation transactions, fast ordered metadata at the scale of millions of objects per disk, and control over when and how data reaches the disk. Every attempt to bolt these onto a file system worked, but cost us performance, correctness or maintainability.
+
+**2. What came before, and why didn't it work?**
+
+- **EBOFS** owned the disk but lacked features.
+- **FileStore on Btrfs** borrowed those features but depended on an unstable file system.
+- **FileStore on XFS** was stable but paid for every missing feature with workarounds: double writes, fragile replay and splitting storms.
+- **NewStore** fixed the metadata problem with RocksDB, but still paid for the file system underneath.
+
+BlueStore is what you get when you keep every lesson: **own the disk, keep metadata in a transactional key-value store, and never write data twice unless it's worth it.** Or, as the paper puts it in its conclusion, the belief that building a storage backend from scratch takes a decade turned out to be wrong for a special-purpose backend.
+
+That's the end of this series! I am still learning, so if you find any mistakes - please feel free to let me know.
+
+Ciao until next time!
